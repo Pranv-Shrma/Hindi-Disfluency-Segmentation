@@ -4,17 +4,9 @@ import csv
 import json
 import requests
 from pydub import AudioSegment
-from time import sleep
 
 # -------------------------------
-# 1. User variables (no args)
-# -------------------------------
-metadata_csv = "data.csv"  # Input CSV with audio and transcription URLs
-output_dir = "new_output_clips"  # Root output folder
-batch_size = 2  # Number of recordings to download at once
-
-# -------------------------------
-# 2. Disfluency patterns
+# 1. Disfluency detection patterns
 # -------------------------------
 DISFLUENCY_PATTERNS = {
     "filled_pause": r"\b(अं|अँ|उम्|हम्|हम्म|उम्म|अह|ओके|अ अ|ह ह ह|ज़|हुह|ओह|उह|हुं हुं|हह|आह|उ उ|हूँ|हम्म्म|आं|आं…|अः|हां…|उहं)\b",
@@ -29,9 +21,10 @@ DISFLUENCY_PATTERNS = {
 }
 
 # -------------------------------
-# 3. Helper functions
+# 2. Helper functions
 # -------------------------------
 def detect_disfluencies(text):
+    """Return list of disfluency types found in text."""
     matches = []
     clean_text = text.strip()
     for dtype, pattern in DISFLUENCY_PATTERNS.items():
@@ -39,12 +32,16 @@ def detect_disfluencies(text):
             matches.append(dtype)
     return matches
 
+
 def clip_audio_segment(audio_path, start_time, end_time, out_path):
+    """Clip audio between start and end (in seconds) and export as WAV."""
     audio = AudioSegment.from_wav(audio_path)
-    clip = audio[start_time*1000:end_time*1000]
+    clip = audio[start_time * 1000:end_time * 1000]
     clip.export(out_path, format="wav")
 
+
 def download_file(url, out_path):
+    """Download a file only if not already present."""
     if os.path.exists(out_path):
         return
     print(f"Downloading {url} ...")
@@ -53,10 +50,11 @@ def download_file(url, out_path):
     with open(out_path, "wb") as f:
         f.write(resp.content)
 
+
 # -------------------------------
-# 4. Main processing
+# 3. Main dataset processing
 # -------------------------------
-def process_dataset(metadata_csv, output_dir, batch_size=2):
+def process_dataset(metadata_csv, output_dir="disfluency_segments"):
     os.makedirs(output_dir, exist_ok=True)
 
     with open(metadata_csv, encoding="utf-8") as f:
@@ -65,38 +63,33 @@ def process_dataset(metadata_csv, output_dir, batch_size=2):
 
     output_rows = []
 
-    # Batch download 2 recordings at a time
-    for i in range(0, len(records), batch_size):
-        batch = records[i:i+batch_size]
-        for r in batch:
-            rec_id = r["recording_id"]
-            audio_url = r["rec_url_gcp"]
-            transcription_url = r["transcription_url_gcp"]
-
-            audio_path = os.path.join(output_dir, f"{rec_id}.wav")
-            trans_path = os.path.join(output_dir, f"{rec_id}.json")
-
-            # Download audio & transcription
-            download_file(audio_url, audio_path)
-            download_file(transcription_url, trans_path)
-            sleep(0.5)  # avoid overwhelming server
-
-    # Now process all recordings
     for r in records:
         rec_id = r["recording_id"]
+        audio_url = r["rec_url_gcp"]
+        transcription_url = r["transcription_url_gcp"]
+
         audio_path = os.path.join(output_dir, f"{rec_id}.wav")
         trans_path = os.path.join(output_dir, f"{rec_id}.json")
-        rec_folder = os.path.join(output_dir, str(rec_id))
-        os.makedirs(rec_folder, exist_ok=True)
 
-        # Load transcription
-        with open(trans_path, encoding="utf-8") as tf:
-            trans_data = json.load(tf)
+        # Download required files
+        download_file(audio_url, audio_path)
+        download_file(transcription_url, trans_path)
+
+        # Load transcription JSON
+        try:
+            with open(trans_path, encoding="utf-8") as tf:
+                trans_data = json.load(tf)
+        except json.JSONDecodeError:
+            print(f"⚠️ Error reading {trans_path}")
+            continue
 
         # JSON is a list of segments
         segments = trans_data
 
-        clip_count = 1
+        if not segments:
+            print(f"⚠️ No segments found in {rec_id}")
+            continue
+
         for seg in segments:
             text = seg.get("text", "")
             start = float(seg.get("start", 0))
@@ -104,16 +97,16 @@ def process_dataset(metadata_csv, output_dir, batch_size=2):
             found_types = detect_disfluencies(text)
 
             if not found_types:
-                continue  # skip segments with no disfluency
+                continue  # Skip segment with no disfluency
 
             for dtype in found_types:
-                clip_name = f"{clip_count}.wav"
-                clip_path = os.path.join(rec_folder, clip_name)
+                clip_name = f"{rec_id}_{start:.2f}_{end:.2f}.wav"
+                clip_path = os.path.join(output_dir, clip_name)
 
-                # Clip audio segment
+                # Clip entire segment containing disfluency
                 clip_audio_segment(audio_path, start, end, clip_path)
 
-                # Capture matched disfluency words
+                # Optionally, capture matched disfluency words for notes
                 pattern = DISFLUENCY_PATTERNS[dtype]
                 matched_words = ", ".join(re.findall(pattern, text))
 
@@ -126,9 +119,8 @@ def process_dataset(metadata_csv, output_dir, batch_size=2):
                     "notes": matched_words
                 })
 
-                clip_count += 1
 
-    # Write CSV
+    # Write dataset CSV
     if output_rows:
         out_csv = os.path.join(output_dir, "disfluency_dataset.csv")
         with open(out_csv, "w", newline="", encoding="utf-8") as cf:
@@ -140,8 +132,17 @@ def process_dataset(metadata_csv, output_dir, batch_size=2):
     else:
         print("⚠️ No disfluencies detected.")
 
+
 # -------------------------------
-# 5. Run the script
+# 4. Entry point
 # -------------------------------
 if __name__ == "__main__":
-    process_dataset(metadata_csv, output_dir, batch_size=batch_size)
+    import argparse
+    parser = argparse.ArgumentParser(description="Hindi Disfluency Extractor")
+    parser.add_argument("--metadata_csv", required=True,
+                        help="Path to CSV containing audio and transcription URLs")
+    parser.add_argument("--output_dir", default="disfluency_segments",
+                        help="Directory to store output clips and CSV")
+    args = parser.parse_args()
+
+    process_dataset(args.metadata_csv, args.output_dir)
